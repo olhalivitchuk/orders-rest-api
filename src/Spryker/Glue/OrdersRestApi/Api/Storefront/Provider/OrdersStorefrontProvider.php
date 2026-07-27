@@ -122,7 +122,9 @@ class OrdersStorefrontProvider extends AbstractStorefrontProvider
         $resource->currencyIsoCode = $orderTransfer->getCurrencyIsoCode();
         $resource->priceMode = $orderTransfer->getPriceMode();
         $resource->totals = OrdersTotalsStorefrontObject::fromArray($this->orderStorefrontMapper->mapTotals($orderTransfer));
-        $resource->context = $orderTransfer->toArray(true, true);
+        // NOTE: `context` (a readable:false internal field) is never read anywhere and not serialized
+        // to output; populating it with the full order transfer graph is pure waste (serializes the
+        // entire order per list item). Left empty to avoid the cost.
 
         return $resource;
     }
@@ -159,16 +161,27 @@ class OrdersStorefrontProvider extends AbstractStorefrontProvider
             'payments' => $this->orderStorefrontMapper->convertTransferCollectionToArray($orderTransfer->getPayments()),
             'shipments' => $this->orderStorefrontMapper->mapShipments($orderTransfer),
             'calculatedDiscounts' => $this->orderStorefrontMapper->convertTransferCollectionToArray($orderTransfer->getCalculatedDiscounts()),
-            'context' => $orderTransfer->toArray(true, true),
+            // `context` omitted on purpose: readable:false, never read/serialized -> populating it with
+            // the full order transfer graph was pure waste (scales with order size).
         ], OrdersStorefrontResource::class);
 
-        foreach ($resource->items as $index => $itemData) {
-            $shipment = $orderTransfer->getItems()->offsetGet($index)?->getShipment();
-            if ($shipment === null) {
-                continue;
-            }
+        // Per-item shipment details are only meaningful for split shipments (an order shipped as
+        // several shipments, e.g. multi-merchant), where the top-level `shippingAddress` is null and
+        // each item must carry its own shipping address. For single-shipment orders the one top-level
+        // `shippingAddress` already conveys this, so dumping a full per-item shipment transfer merely
+        // duplicated it (~1.7KB/item). Legacy Glue never exposed a per-item `shipment` object at all
+        // (RestOrderItemsAttributes has only `idShipment`), so emitting it only for split shipments
+        // restores the pre-API-Platform response for the common single-shipment case while preserving
+        // the split-shipment behavior introduced with the migration.
+        if ($this->hasSplitShipment($orderTransfer)) {
+            foreach ($resource->items as $index => $itemData) {
+                $shipment = $orderTransfer->getItems()->offsetGet($index)?->getShipment();
+                if ($shipment === null) {
+                    continue;
+                }
 
-            $resource->items[$index]['shipment'] = $shipment->toArray(true, true);
+                $resource->items[$index]['shipment'] = $shipment->toArray(true, true);
+            }
         }
 
         return $resource;
